@@ -132,7 +132,7 @@ def make_prior(kind: str, enc):
     return p
 
 
-def load_model(path, device="cuda"):
+def load_model(path, device="cuda", merge_lora: bool = False):
     """Rebuild a checkpoint for evaluation: encoder (+ its LoRA), LIDM head and retrieval prior, in eval mode.
     Returns (enc, model, prior, checkpoint dict). Older checkpoints default to ModernBERT-large and the marker."""
     st = torch.load(path, map_location=device)
@@ -142,10 +142,12 @@ def load_model(path, device="cuda"):
                   joint_layers=c.get("joint_layers", 7))
     if c.get("encoder_lora"):
         enc.load_lora(st["encoder_lora"])
+        if merge_lora:  # inference only: fold LoRA into the base weights (-27% latency; bf16 rounding flips ~1% of answers)
+            enc.model, enc.lora_rank = enc.model.merge_and_unload(), 0
     enc.train(False)
     enc.marker = c.get("option_vector", "marker") == "marker"
     m = LIDM(enc.d, enc.heads, enc.inter, enc.n_layers, c["n_blocks"], c["loops"], c["lora_rank"],
-             dual_score=not c["no_dual_score"], option_vector=c.get("option_vector_resolved", "marker")).to(device).eval()
+             dual_score=not c["no_dual_score"], option_vector=c.get("option_vector_resolved", "marker"), act=enc.act).to(device).eval()
     m.load_state_dict(st["model"])
     return enc, m, make_prior(c.get("prior", "encoder"), enc), st
 
@@ -296,6 +298,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--name", default=None, help="run name (default m1-<run> / stage1-<run>)")
     ap.add_argument("--no-track", action="store_true")
+    ap.add_argument("--resume", help="continue this run from a last.pt: weights, LR schedule, data position and best "
+                    "score; AdamW moments restart (checkpoints do not hold them)")
     args = ap.parse_args()
     if args.stage1:  # stage-1 defaults; flags given explicitly on the command line still win
         ap.set_defaults(**STAGE1)
@@ -331,11 +335,16 @@ def main():
     enc.train(True)
     model = LIDM(enc.d, enc.heads, enc.inter, enc.n_layers, preset["n_blocks"], preset["loops"], a.lora_rank,
                  dual_score=not a.no_dual_score,
-                 option_vector="marker" if a.option_vector == "marker" else enc.pooling).cuda()
+                 option_vector="marker" if a.option_vector == "marker" else enc.pooling, act=enc.act).cuda()
     enc.marker = a.option_vector == "marker"
     model.head.init_from_encoder(enc.model.layers)
     if a.init:
         load_init(model, enc, a.init)
+    start = 0
+    if a.resume:
+        assert not a.init, "--resume already restores the weights"
+        resumed = load_init(model, enc, a.resume)
+        start = torch.load(a.resume, map_location="cpu")["step"]
     prior, tau = None, None
     if a.prior in ("bge", "self"):
         assert not a.no_dual_score, f"--prior {a.prior} needs the dual_score term"
@@ -358,6 +367,8 @@ def main():
     params = [p for g in groups for p in g["params"]]
     opt = torch.optim.AdamW(groups, lr=a.lr, betas=(0.9, 0.98))
     sched = get_cosine_with_min_lr_schedule_with_warmup(opt, max(1, int(a.warmup * total)), total, min_lr_rate=0.1)
+    for _ in range(start):  # resume: the LR where the run stopped
+        sched.step()
     max_loops = preset["loops"]
     val_loops = [L for L in (1, 2, 4, 8) if L <= max_loops] if max_loops > 1 else [1]
     cfg = {**{k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()}, **preset,
@@ -365,6 +376,9 @@ def main():
            "n_options_unique": len({t for it in train for t in option_texts(it)}),
            "trainable_params": n_params, "steps": total, "out_dir": str(out_dir), "bge_tau": tau,
            "option_vector_resolved": model.option_vector}
+    if a.resume:  # the skipped steps must be the same questions in the same order
+        same = ("n_train", "steps", "seed", "batch", "data", "epochs")
+        assert all(resumed.get(k) == cfg[k] for k in same), f"--resume {a.resume}: run differs in {[k for k in same if resumed.get(k) != cfg[k]]}"
 
     tags = {"milestone": "stage1" if a.stage1 else "M1", "stage": "train", "run": a.run, "model": "lidm"}
     with Tracker(a.experiment, name, tags=tags, enabled=not a.no_track) as tr:
@@ -373,8 +387,15 @@ def main():
         print(f"[{name}] {n_params / 1e6:.1f}M trainable, {len(train)} train / {len(val)} val, {total} steps")
         rng = random.Random(a.seed)
         best = -float("inf")  # best score; score = -val_loss, val_acc or val_acc_zs
-        step, run_loss, t0 = 0, 0.0, time.time()
-        pbar = tqdm(total=total, desc=name, dynamic_ncols=True)
+
+        def score_of(v):
+            return {"acc": v["val_acc"], "zs": v.get("val_acc_zs", v["val_acc"]), "loss": -v["val_loss"]}[a.select]
+
+        if a.resume and (out_dir / "best.pt").exists():
+            best = score_of(torch.load(out_dir / "best.pt", map_location="cpu")["val"])
+        step, run_loss, t0 = start, 0.0, time.time()
+        skip = start  # resume: steps already trained, replayed without training (same seeded data order)
+        pbar = tqdm(total=total, initial=start, desc=name, dynamic_ncols=True)
 
         def evaluate(epoch: float):
             nonlocal best
@@ -384,7 +405,7 @@ def main():
             state = {"model": model.state_dict(), "config": cfg, "epoch": epoch, "step": step, "val": v}
             if a.encoder_lora:
                 state["encoder_lora"] = enc.lora_state()
-            score = {"acc": v["val_acc"], "zs": v.get("val_acc_zs", v["val_acc"]), "loss": -v["val_loss"]}[a.select]
+            score = score_of(v)
             if score > best:
                 best = score
                 torch.save(state, out_dir / "best.pt")
@@ -395,6 +416,12 @@ def main():
         for epoch in range(a.epochs):
             rng.shuffle(train)
             for s in range(0, len(train), a.batch):
+                if skip:  # replay the step's draw from rng so later steps sample as in the original run
+                    # shortcut: --prior dropout draws are not replayed, so resume is exact only without --prior
+                    if not a.fixed_loops:
+                        rng.randint(1, max_loops)
+                    skip -= 1
+                    continue
                 chunk = length_sorted(train[s:s + a.batch])
                 # sampled depth per step (1 for unlooped runs), or always max_loops with --fixed-loops
                 loops = max_loops if a.fixed_loops else rng.randint(1, max_loops)

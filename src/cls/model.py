@@ -37,8 +37,10 @@ class Encoder:
         if lora_rank:
             from peft import LoraConfig, get_peft_model
 
+            targets = (["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+                       if self.model.config.model_type == "ultrabert" else ["Wqkv", "Wo", "Wi"])
             self.model = get_peft_model(self.model, LoraConfig(r=lora_rank, lora_alpha=2 * lora_rank,
-                                                               lora_dropout=0.05, target_modules=["Wqkv", "Wo", "Wi"]))
+                                                               lora_dropout=0.05, target_modules=targets))
             for p in self.lora_params():
                 p.data = p.data.float()  # fp32 master weights; the frozen base stays bf16
             # recompute each layer in backward: grads through 28 layers of both passes would not fit otherwise
@@ -48,6 +50,7 @@ class Encoder:
         self.d, self.heads, self.inter, self.n_layers = (cfg.hidden_size, cfg.num_attention_heads,
                                                          cfg.intermediate_size, cfg.num_hidden_layers)
         self.pooling = _pooling(name)
+        self.act = "silu" if getattr(cfg, "hidden_act", None) == "silu" else "gelu"  # the head's FFN copies this encoder's
         self.marker = True  # pass B prepends the [MASK] marker; False for option_vector 'cls' / 'mean'
         assert option_attn in ("none", "state", "dj"), option_attn
         # 'state' = LIDM-X: options read pass A at every layer; 'dj' = LIDM-DJ: the top joint_layers run each
@@ -131,23 +134,56 @@ class Encoder:
         return ha, a_mask, ho, o_mask, owner
 
 
-def _qkv_out(base):
-    """ModernBERT attention pieces as functions of (layer, x): q/k/v with RoPE, and the output projection."""
-    from transformers.models.modernbert.modeling_modernbert import apply_rotary_pos_emb
+class _Arch:
+    """The encoder pieces the custom LIDM-X / LIDM-DJ loops call, for ModernBERT and UltraBERT (same pre-norm layer:
+    h + attn(norm(h)), then h + mlp(norm(h)); the bidirectional window |pos_q - pos_k| <= config.sliding_window)."""
 
-    heads = base.config.num_attention_heads
-    hd = base.config.hidden_size // heads
+    def __init__(self, base):
+        cfg = base.config
+        self.base, self.ultra = base, cfg.model_type == "ultrabert"
+        self.heads = cfg.num_attention_heads
+        self.hd = getattr(cfg, "head_dim", None) or cfg.hidden_size // self.heads
+        self.window, self.layer_types = cfg.sliding_window, list(cfg.layer_types)
+        if self.ultra:
+            from transformers.models.ultrabert.modeling_ultrabert import (
+                apply_rotary_pos_emb,
+            )
 
-    def qkv(layer, x, cos_sin):
-        b, t, _ = x.shape
-        q, k, v = layer.attn.Wqkv(x).view(b, t, 3, heads, hd).unbind(2)
-        q, k = apply_rotary_pos_emb(q.transpose(1, 2), k.transpose(1, 2), *cos_sin)
-        return q, k, v.transpose(1, 2)
+            assert cfg.num_key_value_heads == cfg.num_attention_heads, "grouped KV heads not supported"
+        else:
+            from transformers.models.modernbert.modeling_modernbert import (
+                apply_rotary_pos_emb,
+            )
+        self.rope = apply_rotary_pos_emb
 
-    def out(layer, o):  # B x H x T x hd -> B x T x d
-        return layer.attn.Wo(o.transpose(1, 2).reshape(o.shape[0], o.shape[2], -1))
+    def embed(self, ids):
+        return self.base.embed_tokens(ids) if self.ultra else self.base.embeddings(input_ids=ids)
 
-    return qkv, out
+    def final_norm(self, h):
+        return self.base.norm(h) if self.ultra else self.base.final_norm(h)
+
+    def ltype(self, layer) -> str:
+        return self.layer_types[layer.self_attn.layer_idx] if self.ultra else layer.attention_type
+
+    def qkv(self, layer, h, cos_sin):
+        """Pre-attention norm, q/k/v (B x H x T x hd) with RoPE."""
+        b, t, _ = h.shape
+        if self.ultra:
+            x, att = layer.input_layernorm(h), layer.self_attn
+            q, k, v = (proj(x).view(b, t, self.heads, self.hd).transpose(1, 2) for proj in (att.q_proj, att.k_proj, att.v_proj))
+        else:
+            q, k, v = layer.attn.Wqkv(layer.attn_norm(h)).view(b, t, 3, self.heads, self.hd).unbind(2)
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k = self.rope(q, k, *cos_sin)
+        return q, k, v
+
+    def out(self, layer, o):  # B x H x T x hd -> B x T x d
+        proj = layer.self_attn.o_proj if self.ultra else layer.attn.Wo
+        return proj(o.transpose(1, 2).reshape(o.shape[0], o.shape[2], -1))
+
+    def mlp(self, layer, h):
+        """The feed-forward branch, its pre-norm included (add it to the residual)."""
+        return layer.mlp(layer.post_attention_layernorm(h) if self.ultra else layer.mlp_norm(h))
 
 
 def _self_masks(real, pos, w):
@@ -170,8 +206,8 @@ def _dj_forward(base, a_ids, a_mask, o_ids, o_mask, owner, joint):
     from torch.utils.checkpoint import checkpoint
 
     cfg = base.config
-    qkv, out = _qkv_out(base)
-    w, dev, n_layers = cfg.sliding_window, a_ids.device, len(base.layers)
+    arch = _Arch(base)
+    w, dev, n_layers = arch.window, a_ids.device, len(base.layers)
     split = n_layers - joint
     assert 0 < joint <= n_layers, joint
     (b, ta), (u, to) = a_ids.shape, o_ids.shape
@@ -180,15 +216,15 @@ def _dj_forward(base, a_ids, a_mask, o_ids, o_mask, owner, joint):
     pos_j = torch.cat([pos_a[owner], a_mask.sum(1)[owner][:, None] + pos_o], 1)  # U x (Ta + To)
     masks = {"a": _self_masks(a_mask, pos_a, w), "o": _self_masks(o_mask, pos_o, w),
              "j": _self_masks(torch.cat([a_mask[owner], o_mask], 1), pos_j, w)}
-    h_a, h_o = base.embeddings(input_ids=a_ids), base.embeddings(input_ids=o_ids)
+    h_a, h_o = arch.embed(a_ids), arch.embed(o_ids)
     rope = {(k, lt): base.rotary_emb(h_a, pos, lt) for k, pos in (("a", pos_a), ("o", pos_o), ("j", pos_j))
             for lt in set(cfg.layer_types)}
 
     def block(layer, h, key):  # one ModernBERT layer on sequences that attend within themselves
-        lt = layer.attention_type
-        q, k, v = qkv(layer, layer.attn_norm(h), rope[key, lt])
-        h = h + out(layer, F.scaled_dot_product_attention(q, k, v, attn_mask=masks[key][lt]))
-        return h + layer.mlp(layer.mlp_norm(h))
+        lt = arch.ltype(layer)
+        q, k, v = arch.qkv(layer, h, rope[key, lt])
+        h = h + arch.out(layer, F.scaled_dot_product_attention(q, k, v, attn_mask=masks[key][lt]))
+        return h + arch.mlp(layer, h)
 
     def low(layer, h_a, h_o):
         return block(layer, h_a, "a"), block(layer, h_o, "o")
@@ -205,7 +241,7 @@ def _dj_forward(base, a_ids, a_mask, o_ids, o_mask, owner, joint):
         h_a, h_o = checkpoint(fn, layer, h_a, h_o, use_reentrant=False) if ckpt else fn(layer, h_a, h_o)
         outs_a.append(h_a)
         outs_o.append(h_o if i < split else h_o[:, ta:].contiguous())  # a view would keep every joint copy alive
-    outs_a[-1], outs_o[-1] = base.final_norm(h_a), base.final_norm(h_o[:, ta:])
+    outs_a[-1], outs_o[-1] = arch.final_norm(h_a), arch.final_norm(h_o[:, ta:])
     return tuple(outs_a), tuple(outs_o)
 
 
@@ -218,8 +254,8 @@ def _x_forward(base, a_ids, a_mask, o_ids, o_mask, owner):
     from torch.utils.checkpoint import checkpoint
 
     cfg = base.config
-    qkv, out = _qkv_out(base)
-    w, dev = cfg.sliding_window, a_ids.device
+    arch = _Arch(base)
+    w, dev = arch.window, a_ids.device
     ta, to = a_ids.shape[1], o_ids.shape[1]
     pos_a = torch.arange(ta, device=dev)
     pos_o = a_mask.sum(1)[owner][:, None] + torch.arange(to, device=dev)  # U x To
@@ -232,19 +268,19 @@ def _x_forward(base, a_ids, a_mask, o_ids, o_mask, owner):
     near_o = ((pos_o[:, :, None] - pos_o[:, None]).abs() <= w)[:, None]
     masks = {"full_attention": (full_a, torch.cat([to_a.expand(-1, -1, to, -1), to_o], -1)),
              "sliding_attention": (local_a, torch.cat([to_a & near_a, to_o & near_o], -1))}
-    h_a, h_o = base.embeddings(input_ids=a_ids), base.embeddings(input_ids=o_ids)
+    h_a, h_o = arch.embed(a_ids), arch.embed(o_ids)
     rope = {lt: (base.rotary_emb(h_a, pos_a[None].expand(len(a_ids), -1), lt), base.rotary_emb(h_o, pos_o, lt))
             for lt in set(cfg.layer_types)}
 
     def step(layer, h_a, h_o):
-        (r_a, r_o), (m_a, m_o) = rope[layer.attention_type], masks[layer.attention_type]
-        q_a, k_a, v_a = qkv(layer, layer.attn_norm(h_a), r_a)
-        q_o, k_o, v_o = qkv(layer, layer.attn_norm(h_o), r_o)
+        (r_a, r_o), (m_a, m_o) = rope[arch.ltype(layer)], masks[arch.ltype(layer)]
+        q_a, k_a, v_a = arch.qkv(layer, h_a, r_a)
+        q_o, k_o, v_o = arch.qkv(layer, h_o, r_o)
         att_o = F.scaled_dot_product_attention(q_o, torch.cat([k_a[owner], k_o], 2), torch.cat([v_a[owner], v_o], 2),
                                                attn_mask=m_o)
-        h_a = h_a + out(layer, F.scaled_dot_product_attention(q_a, k_a, v_a, attn_mask=m_a))
-        h_o = h_o + out(layer, att_o)
-        return h_a + layer.mlp(layer.mlp_norm(h_a)), h_o + layer.mlp(layer.mlp_norm(h_o))
+        h_a = h_a + arch.out(layer, F.scaled_dot_product_attention(q_a, k_a, v_a, attn_mask=m_a))
+        h_o = h_o + arch.out(layer, att_o)
+        return h_a + arch.mlp(layer, h_a), h_o + arch.mlp(layer, h_o)
 
     ckpt = torch.is_grad_enabled() and base.training  # recompute each layer in backward, as HF does with LoRA
     outs_a, outs_o = [], []
@@ -252,7 +288,7 @@ def _x_forward(base, a_ids, a_mask, o_ids, o_mask, owner):
         h_a, h_o = checkpoint(step, layer, h_a, h_o, use_reentrant=False) if ckpt else step(layer, h_a, h_o)
         outs_a.append(h_a)
         outs_o.append(h_o)
-    outs_a[-1], outs_o[-1] = base.final_norm(h_a), base.final_norm(h_o)  # HF's last hidden state is after final_norm
+    outs_a[-1], outs_o[-1] = arch.final_norm(h_a), arch.final_norm(h_o)  # HF's last hidden state is after the final norm
     return tuple(outs_a), tuple(outs_o)
 
 
@@ -277,7 +313,7 @@ def _masked_mean(x, m):
 
 class LIDM(nn.Module):
     def __init__(self, d=1024, heads=16, inter=2624, n_layers=28, n_blocks=2, loops=1, lora_rank=16,
-                 dual_score=True, option_vector="marker"):
+                 dual_score=True, option_vector="marker", act="gelu"):
         """option_vector: how an option's head output becomes its score: 'marker' = the [MASK] token after [CLS]
         (needs Encoder.encode_options(marker=True)); 'cls' = its first token; 'mean' = mean of its tokens."""
         super().__init__()
@@ -285,7 +321,7 @@ class LIDM(nn.Module):
         self.option_vector = option_vector
         self.mix_a = nn.Parameter(torch.zeros(n_layers))  # softmax layer mix per pass (Peters et al.)
         self.mix_b = nn.Parameter(torch.zeros(n_layers))
-        self.head = FusionHead(d, heads, inter, n_blocks, loops, lora_rank)
+        self.head = FusionHead(d, heads, inter, n_blocks, loops, lora_rank, act)
         self.scorer = nn.Linear(d, 1)
         self.dual_scale = nn.Parameter(torch.tensor(1.0)) if dual_score else None
 

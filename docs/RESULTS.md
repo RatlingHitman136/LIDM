@@ -1,5 +1,25 @@
 # Results
 
+## Summary (2026-11-26)
+
+Sections are in date order. The decisive ones:
+
+| Question | Answer | Section |
+|---|---|---|
+| Final model | LIDM-X on UltraBERT-380M, commercial-clean data, stage 1p → 2 → 3a (general) / soft 2c (per task) | UltraBERT-380M retrain |
+| vs a joint encoder, same bare encoder and data, after stage 2 | leads on 12 of 18 rows (typed decisions 0.598 vs 0.550, RACE +12, 13-40 options +22), ties on 4, trails on PAWS (−3.4) | UltraBERT-380M retrain |
+| ... after soft 2c on typed decisions, 3 seeds | tie: 0.791 vs 0.789 (+0.2 [−1.0, +1.4]); Brier 0.045 vs 0.049; ECE 0.030 both; 71 vs 46 ms per case | UltraBERT-380M retrain |
+| Why LIDM-X, not the late split | late split −8.1 vs Laya on option-reading rows; LIDM-X +2.7 | LIDM-X |
+| Two-way top layers (LIDM-DJ) | rejected, −10.3 | LIDM-DJ |
+| Looped head | no gain in stage 1 or stage 2 | Looped LIDM-X |
+| Soft targets | the biggest single gain, in 2c (0.774 → 0.793; Brier 0.261 → 0.049) | Next stages on LIDM-X |
+| Human-vote soft labels (3a) | vote match learned (GoEmotions Brier 0.20 → 0.07); not before a task fine-tune | Stage 3; Fair-comparison checks |
+| Long option lists vs Laya's budget | Laya at 2,048 tokens gets worse (0.360 → 0.229); LIDM-X 0.627 | Fair-comparison checks |
+| VitaminC gap | data, not architecture: minimal pairs close it for both | Minimal pairs |
+| Retrieval prior at inference | not adopted (helps intents, hurts elsewhere) | Retrieval prior |
+
+Not reached: Banking77 N=77 ≥ 0.70 (final 0.642 names / 0.671 descriptions; bge 0.696). GOALS.md, "Outcome".
+
 ## M0 — baselines (complete)
 
 Hardware: RTX 4070 SUPER, bf16, SDPA, Laya 0.4.20, batch-1 latency (p50 over 100 calls, Banking77 N=77). Single run per model (inference is deterministic; B4 is one training seed).
@@ -716,6 +736,8 @@ LIDM 0.435-0.599; bge 0.695 / 0.844.
 - Looping does nothing in stage 1: 1, 2 and 4 loops agree to the third decimal on validation and Banking77.
 - More label variety did not raise Banking77 over LIDM-X on the original stage-1 data (0.617 vs 0.628, a different
   mix and length; no unlooped stage-1b LIDM-X run to separate the two).
+- Stage 2 from this checkpoint (`s2bxl-lidm`, looped, 2 h 29 min): dev accuracy at 1 / 2 / 4 loops 0.675 / 0.673 / 0.668
+  (unlooped `s2x-lidm` 0.675). Looping adds nothing in stage 2 either; downstream evaluations were not run.
 
 ---
 
@@ -819,6 +841,251 @@ for LIDM-X, but confidence does not single out the questions whose answer is "do
   held-out cases do much more (typed decisions after 2c: 0.163 -> 0.026). Ship the general temperatures as the default
   and recalibrate per deployment on a few hundred labelled cases.
 - **Abstaining** is best handled outside the options: answer from the real options and route low-confidence cases on.
+
+---
+
+## Fair-comparison checks: Laya with soft targets, seeds, the stacked recipe (2026-11-25)
+
+`scripts/run_fair_checks.sh`. Laya's own trainer reads the benchmark's soft gold (`data/td/train_laya_soft.jsonl`,
+`{state, questions, gold}`), so both models now get soft 2c from their stage-2 checkpoints (`s2x-lidm`, `s2-laya`); seeds
+1 and 2 vary only the 2c fine-tune (data order, dropout), not stage 2 (`scripts/summarize_seeds.py`; calibrated ECE =
+one temperature per question type fitted on each run's own dev predictions).
+
+| Typed decisions (2,000 questions) | Seeds | Accuracy | Brier vs soft gold | Calibrated ECE | ms per case |
+|---|---|---|---|---|---|
+| **LIDM-X, soft 2c** | 3 | **0.792 ± 0.001** | **0.048** | **0.024 ± 0.005** | 67 |
+| **Laya, soft 2c** | 3 | 0.781 ± 0.001 | 0.051 | 0.026 ± 0.005 | **42** |
+| LIDM-X, 3a then soft 2c | 1 | 0.775 | 0.048 | 0.018 | 67 |
+| LIDM-X, hard 2c | 1 | 0.774 | 0.261 | 0.037 | 67 |
+| Laya, hard 2c | 1 | 0.756 | 0.173 | 0.060 | 42 |
+
+- **With soft targets for both, LIDM-X leads by +1.1** (+1.2 / +1.0 / +1.0 seed by seed; single-seed paired p = 0.15).
+  The earlier +3.7 was mostly Laya missing soft targets. Calibration is a tie; latency favours Laya (42 vs 67 ms per
+  5-question case).
+- **3a before 2c costs accuracy** (0.775 vs 0.793, −1.75 [−3.1, −0.4], p = 0.01) despite the best ECE (0.018): 3a belongs
+  to the general model used without a task fine-tune, not before one.
+- Seed spread is ±0.1 point for both models, so single-run 2c differences of a point or more are not seed noise here
+  (stage-2 seeds untested).
+
+**Laya at a 2,048-token option budget** (`s2-laya-big`, `scripts/run_laya_big.sh`): stage 2 retrained at `max_len 4096,
+head_max_len 2048` (micro-batch 4 x 16; 8 x 8 ran out of GPU memory at step ~600), 1 h 37 min; 17 questions still
+skipped as too long, as at 512.
+
+| Task | Laya, budget 512 | Laya, budget 2,048 | LIDM-X |
+|---|---|---|---|
+| Banking77, 77 descriptions | 0.360 | **0.229** | **0.627** |
+| Banking77, 77 names | 0.547 | 0.502 | **0.625** |
+| 13-40 options | 0.300 | **0.341** | 0.286 |
+| 40 held-out label sets | 0.571 | 0.576 | **0.594** |
+| VitaminC | 0.768 | **0.778** | 0.708 |
+| RACE / QuAIL | 0.505 / 0.544 | 0.509 / 0.553 | **0.607 / 0.631** |
+| typed decisions, unseen schemas | 0.503 | 0.508 | **0.550** |
+
+- Room for every description makes Laya worse on them (0.360 -> 0.229), not better: ~2,000 tokens of options packed
+  into one sequence crowd each other. LIDM-X's lead on many long options is architectural (+39.8 against the
+  larger-budget Laya), not a budget setting. BACKLOG item 7 is settled.
+
+---
+
+## Retrieval prior at inference (2026-11-25)
+
+`scripts/eval_retrieval_prior.py` (`artifacts/retrieval_prior.json`): for choice questions, score = LIDM-X (s2x-lidm)
+logit + w x cos(query, option); w fitted on 20 of the 40 held-out label sets (split by source) and applied everywhere.
+Retrievers: bge-base (w = 6) and UltraBERT-Embed-150M (instruction prompt on the query, `Label: ` on options; w = 8).
+
+| Set | LIDM-X | bge alone | bge blend | UltraBERT-Embed alone | UltraBERT blend |
+|---|---|---|---|---|---|
+| Banking77, 77 names | 0.620 | **0.696** | 0.654 | 0.656 | 0.662 |
+| Banking77, 77 descriptions | 0.625 | **0.728** | 0.674 | 0.679 | 0.681 |
+| CLINC150 (in-domain for LIDM) | 0.798 | 0.728 | 0.820 | 0.715 | **0.823** |
+| held-out label sets, unseen half | **0.535** | 0.317 | 0.502 | 0.399 | 0.512 |
+| CondaQA / ANLI | 0.572 / 0.389 | | 0.536 / 0.391 | | **0.609 / 0.409** |
+| WANLI / QuAIL / RACE | **0.689 / 0.632 / 0.604** | | 0.677 / 0.632 / 0.597 | | 0.640 / 0.622 / 0.597 |
+| typed decisions (choice) | **0.552** | 0.228 | 0.540 | 0.432 | 0.538 |
+
+- A fixed blend helps intent-style labels (+3 to +6) but stays below bge alone on Banking77, and costs 2-3 points on
+  other label sets and up to 5 on some reading tasks: one weight cannot serve both. A prior needs gating by question
+  kind, or training with it (`--prior`, with prior dropout) so the head learns when to trust it; not adopted as an
+  inference add-on.
+
+---
+
+## LIDM-X latency (2026-11-25)
+
+`scripts/profile_latency.py` (120 typed-decisions cases, 5 questions over one state, one case per call) and
+`load_model(..., merge_lora=True)` / `eval_typed_decisions.py --merge-lora`:
+
+| ms per case | encoder passes | head | total (profile) | total (evaluation harness) |
+|---|---|---|---|---|
+| LIDM-X soft 2c, LoRA adapters | 54.2 | 5.3 | 59.5 | 70.5 |
+| LIDM-X soft 2c, LoRA merged | 38.6 | 5.0 | **43.6** | **63.2** |
+| Laya (same harness) | | | | 42 |
+
+Merging the encoder LoRA into the base weights cuts 27% of the model time at no accuracy cost (typed decisions 0.7995
+merged vs 0.793; 1.2% of answers flip from bf16 rounding). The rest of the gap to Laya is structural: pass A
+re-encodes the state with every question (5x per case), which only a model trained to share the state across a
+case's questions avoids.
+
+---
+
+## Minimal pairs: VitaminC continuation (2026-11-25)
+
+`scripts/prepare_minimal_pairs.py`, `scripts/run_minpairs.sh` (logs/minpairs/): one more pass from each model's
+stage-2 checkpoint on 12,000 VitaminC claims x 2 evidence revisions with different labels (24,000 questions, CC BY-SA
+3.0) + 24,000 stage-2 replay questions; LIDM-X `s2x-lidm` -> `s2xv-lidm` (lr 5e-5), Laya `s2-laya` -> `s2v-laya`
+(its trainer defaults). Evaluation: 500 VitaminC test pairs (both revisions of a claim), 1,000 PAWS test pairs
+(word swaps that flip meaning; evaluation only, licence), the context suite, typed decisions. Paired bootstrap 95% CIs.
+
+| | LIDM-X before -> after | Laya before -> after |
+|---|---|---|
+| VitaminC pairs, accuracy | 0.657 -> **0.853** (+19.6 [+16.6, +22.5]) | 0.741 -> **0.854** (+11.3 [+8.7, +14.0]) |
+| VitaminC pairs, both revisions right | 0.352 -> **0.722** | 0.548 -> **0.724** |
+| PAWS (transfer) | 0.752 -> 0.785 (+3.3 [+1.1, +5.3]) | 0.894 -> **0.904** (+1.0 [-0.4, +2.4]) |
+| context suite VitaminC | 0.708 -> 0.856 | 0.768 -> **0.873** |
+| RACE / QuAIL | **0.607 / 0.631** -> 0.584 / 0.586 (-2.3, -4.5) | 0.505 / 0.544 -> 0.496 / 0.549 |
+| CondaQA | **0.566** -> 0.525 (-4.1) | 0.533 -> 0.510 (-2.3) |
+| BoolQ / ANLI / WANLI | 0.802 / 0.412 / 0.662 -> 0.801 / 0.396 / 0.664 | 0.800 / 0.441 / 0.591 -> 0.829 / 0.441 / 0.609 |
+| typed decisions (eval harness) | 0.549 -> 0.556, Brier 0.217 -> 0.245 | 0.502 -> 0.530, Brier 0.264 -> 0.324 |
+
+- The VitaminC gap was data, not architecture: with minimal pairs both models reach the same accuracy (0.853 vs
+  0.854) and the same pair consistency (0.722 vs 0.724; LIDM-X started 20 points lower on it).
+- PAWS moves little and stays far apart (0.785 vs 0.904). Both PAWS sentences sit in the state, which LIDM-X's
+  pass A reads jointly, so this is not the late split; but the released Laya checkpoint was trained on an unknown
+  mixture that may include paraphrase pairs, so PAWS is not a clean transfer test for Laya. The UltraBERT retrain
+  (both models from the bare encoder, same data) re-runs this evaluation.
+- As a continuation the pass costs LIDM-X reading (RACE -2.3, QuAIL -4.5, CondaQA -4.1) at lr 5e-5, while Laya at its
+  lower encoder lr does not; Brier gets worse for both (the pass is hard-label). So minimal pairs belong in stage 1
+  (folded into `data/stage1p`), not in a late hard pass.
+
+---
+
+## UltraBERT-380M retrain: LIDM-X vs a same-backbone joint baseline (2026-11-26)
+
+`scripts/run_ultra.sh` (logs/ultra/), `scripts/summarize_ultra.py`. Both models start from bare `dmis-lab/UltraBERT-380M`
+(Apache-2.0) and see the same data at every stage. **LIDM-X**: the ModernBERT recipe (LoRA r = 16, 2-block head
+initialised from the top encoder layers, SwiGLU feed-forward), `--option-attn state`. **Joint baseline**: Laya's
+architecture (joint encoder + 2-layer head) and its own trainer with defaults (encoder lr 2.5e-5, head 1e-4,
+`max_len 1024, head_max_len 512`), from a fresh head (`scripts/make_laya_base.py`); it is *not* the released Laya
+checkpoint, whose pretraining mixture is unknown.
+
+**Stage 1** on `data/stage1p` (489,713 questions, one pass; `scripts/prepare_stage1p.py`): commercial-clean only, CLINC150
+removed and its labels banned (CLINC150 is now a zero-shot test for both), VitaminC minimal pairs folded in, abstain
+options paraphrased. LIDM-X 3,826 steps x 128, about 14 h at ~11 s per step plus validation (paused once at step
+2,684 and resumed from step 2,500 with `--resume`; AdamW moments restarted), peak 8.7 GB; joint baseline 7 h 11 min
+(183 rows skipped: options did not fit). LIDM-X validation (stage1b_val): overall 0.795, zero-shot labels 0.394 (flat
+from step 1,500), held-out labels 0.984 (ModernBERT looped stage 1b: 0.797 / 0.428 / 0.978).
+**Stage 2**: the same 134,621 questions as `s2x-lidm` / `s2-laya` (LIDM-X 2 h 23 min, peak 5.5 GB; joint 2 h 07 min).
+
+After stage 2 (paired 95% CI by resampling questions; ModernBERT-large columns for reference, Laya = released-Laya
+based):
+
+| Task | UltraBERT joint | **UltraBERT LIDM-X** | X − joint | ModernBERT Laya / LIDM-X |
+|---|---|---|---|---|
+| typed decisions, unseen schemas | 0.550 | **0.598** | +4.7 [+2.3, +7.2] | 0.504 / 0.551 |
+| RACE | 0.580 | **0.704** | +12.4 [+9.5, +15.1] | 0.505 / 0.607 |
+| QuAIL | 0.629 | **0.688** | +5.9 [+3.2, +8.6] | 0.544 / 0.631 |
+| BoolQ | 0.771 | **0.839** | +6.8 [+4.2, +9.5] | 0.800 / 0.802 |
+| SQuAD 2.0 answerable | 0.681 | **0.762** | +8.1 [+5.3, +10.8] | 0.677 / 0.704 |
+| PubMedQA | 0.638 | **0.700** | +6.2 [+3.6, +8.6] | 0.607 / 0.622 |
+| CondaQA | 0.539 | **0.618** | +7.9 [+4.7, +11.2] | 0.533 / 0.566 |
+| ANLI | 0.410 | **0.480** | +7.0 [+3.8, +10.4] | 0.441 / 0.412 |
+| WANLI | 0.659 | 0.661 | +0.2 [−2.6, +3.2] | 0.591 / 0.662 |
+| VitaminC (in stage 1 now) | 0.837 | 0.847 | +1.0 [−1.1, +3.0] | 0.768 / 0.708 |
+| VitaminC pairs; both revisions right | 0.837; 0.694 | 0.832; 0.680 | −0.5 [−2.5, +1.5] | 0.741 / 0.657 |
+| PAWS (evaluation only) | **0.691** | 0.657 | −3.4 [−5.8, −1.0] | 0.894 / 0.752 |
+| When2Call | 0.365 | 0.343 | −2.2 [−5.2, +0.8] | 0.135 / 0.380 |
+| 40 held-out label sets | 0.599 | **0.649** | +5.0 [+3.2, +6.7] | 0.571 / 0.594 |
+| ↳ 13-40 options | 0.226 | **0.447** | +22.1 [+14.3, +29.5] | 0.300 / 0.286 |
+| Banking77, 77 names | 0.653 | 0.642 | −1.1 [−3.9, +1.8] | 0.547 / 0.625 |
+| Banking77, 77 descriptions | 0.625 | **0.671** | +4.6 [+1.5, +8.0] | 0.360 / 0.627 |
+| CLINC150, 150 names (zero-shot now) | 0.697 | **0.727** | +3.0 [+0.1, +6.0] | 0.614 / 0.798* |
+| ms per 5-question case | **46** | 71 | | 42 / 67 |
+
+\* contaminated: the ModernBERT stage 1 contained CLINC150 train.
+
+- From the same bare encoder and data, **LIDM-X leads the joint baseline on 12 of 18 rows, by 3-22 points**, ties on 4
+  (VitaminC, its pairs, WANLI, Banking77 names) and trails on PAWS (−3.4) and When2Call (−2.2, n.s.). The reading
+  lead (RACE +12, BoolQ +7, SQuAD 2.0 +8) is larger than against the released-Laya-based model on ModernBERT.
+- **PAWS was Laya's pretraining, not the joint architecture**: the released-Laya-based model reached 0.894, the joint
+  baseline from the bare encoder 0.691 (LIDM-X 0.657).
+- UltraBERT plus the cleaner stage 1 lifts LIDM-X over its ModernBERT version on almost every row (typed decisions
+  0.551 -> 0.598, RACE +10, BoolQ +4, ANLI +7, CondaQA +5, held-out label sets +5.5, 13-40 options +16), while CLINC150
+  is now a clean zero-shot number (0.727).
+- Caveat: the joint baseline runs Laya's trainer at Laya's fine-tuning defaults from a bare encoder; no learning-rate
+  search was done for either model at this stage. One seed per stage.
+
+**3a (general LIDM-X model)** from `u-s2-lidm`, as `s3a-lidm` (1 h 16 min): Brier vs human votes GoEmotions 0.197 ->
+**0.066**, DICES 0.155 -> **0.049**, ChaosNLI (never trained) 0.150 -> 0.178, as on ModernBERT (vote match learned
+where trained, not transferred to NLI disagreement). General temperatures for the 3a model (`fit_temperatures.py`) are
+1.2-1.85 per question type x option count (mildly overconfident raw outputs).
+
+**Abstain by confidence** (`eval_abstain_confidence.py`; options as evaluated -> real options only, threshold fitted on dev):
+
+| Task (gold abstains) | LIDM-X stage 2 | LIDM-X 3a | joint stage 2 |
+|---|---|---|---|
+| CondaQA (6.4%) | 0.606 -> **0.648** | 0.602 -> **0.654** | 0.492 -> 0.591 |
+| ANLI (32.0%) | 0.456 -> 0.462 | 0.441 -> 0.447 | 0.409 -> 0.421 |
+| VitaminC (12.8%) | **0.855** -> 0.803 | **0.855** -> 0.814 | **0.837** -> 0.797 |
+
+Dropping the abstain option still helps CondaQA (its "don't know" wording is held out of training; +4 to +5, joint
++10) and barely moves ANLI (+0.6; "neutral" is one of the 8 trained paraphrases), but now costs VitaminC 4-5 points for
+all three models: its "not enough information" is in stage 1 now (minimal pairs), so the models learned to use it.
+Rule: keep an abstain option whose wording was trained; abstain by confidence for unfamiliar abstain wordings.
+
+**Soft 2c, 3 seeds per model** (`summarize_seeds.py`; calibrated ECE = one temperature per type fitted on each run's
+dev predictions):
+
+| Typed decisions (2,000 questions) | Accuracy | Brier vs soft gold | Calibrated ECE | ms per case |
+|---|---|---|---|---|
+| UltraBERT LIDM-X, soft 2c | 0.791 ± 0.009 (0.794 / 0.799 / 0.782) | **0.045** ± 0.001 | 0.030 ± 0.009 | 71 |
+| UltraBERT joint, soft 2c | 0.789 ± 0.002 (0.789 / 0.791 / 0.788) | 0.049 ± 0.003 | 0.030 ± 0.002 | **46** |
+| ModernBERT LIDM-X / Laya, soft 2c | 0.792 / 0.781 | 0.048 / 0.051 | 0.024 / 0.026 | 67 / 42 |
+
+Seed by seed +0.6 / +0.7 / −0.7; seed-averaged paired difference **+0.2 [−1.0, +1.4]** (cases resampled): a tie.
+After 2c (seed 0): VitaminC pairs 0.800 vs 0.820 (−2.0 [−4.4, +0.5]; both revisions right 0.614 vs 0.666, down from
+0.680 / 0.694 after stage 2), PAWS 0.717 vs 0.697 (+2.0 [−0.3, +4.5]).
+
+- **With a task fine-tune on soft targets the two architectures tie on typed decisions** (+0.2), as on ModernBERT
+  (+1.1 there, against released-Laya-based models). LIDM-X's +4.7 on unseen schemas after stage 2 does not survive
+  1,080 training cases of the target task; its advantage is zero-shot and few-shot, and on reading, long and many
+  options. Brier stays slightly better for LIDM-X (0.045 vs 0.049); latency stays worse (71 vs 46 ms per 5-question
+  case; 1.5x).
+- The 2c fine-tune costs some minimal-pair consistency for both (VitaminC both-right −7 / −3 points): keep a slice of
+  stage-1 minimal pairs as replay in task fine-tunes where such contrasts matter.
+- LIDM-X's seed spread is larger here (±0.9 vs ±0.1 on ModernBERT); one seed (0.782) drives it.
+
+---
+
+## Hub export: lidm-x-ultrabert-380m (2026-11-30)
+
+`scripts/export_hub.py` writes `dist/lidm-x-ultrabert-380m/`: the general model `u-s3a-lidm`, with encoder LoRA
+merged into UltraBERT in fp32, the fusion head and temperatures, as a self-contained `trust_remote_code` folder (code
+in `hub/lidmx/`; model card `hub/lidmx/README.md`). 413M parameters, 1.66 GB. Not uploaded.
+
+**Verification** (`scripts/verify_hub.py`): the folder is loaded with AutoModel in a process that cannot import `cls`.
+- fp32 export vs this repo's code: max probability difference 6e-6 (exact port).
+- Reversed option order: 1e-6.
+- CPU vs GPU: 1e-6.
+- bf16 on GPU vs the evaluated model (bf16 base + fp32 LoRA): same top answer for 97.7-100% of questions per set,
+  accuracy within ±0.4. This is bf16 rounding after the merge, as on ModernBERT.
+- Loaded with `dtype=bfloat16`: 36 ms per 5-question case and 1.6 GB, against 42 ms and 3.7 GB for the default
+  fp32 load (fp32 weights, bf16 autocast); 99% of answers agree.
+- The model card's usage example runs as written.
+
+**Full zero-shot evaluation of `u-s3a-lidm`** (the card's table):
+- typed decisions 0.592 [0.566, 0.618] (Brier vs soft gold 0.182 → 0.168 with temperatures);
+- RACE 0.700, QuAIL 0.674, BoolQ 0.834, SQuAD 2.0 0.760, PubMedQA 0.677, CondaQA 0.622, ANLI 0.457, WANLI 0.670,
+  VitaminC 0.841, When2Call 0.340;
+- held-out label sets 0.640 (13-40 options 0.442);
+- Banking77 names 0.633 and descriptions 0.664; CLINC150 0.686;
+- VitaminC pairs 0.827, PAWS 0.631.
+
+So 3a leaves accuracy at stage-2 level (within ±1-2 of `u-s2-lidm`).
+
+**General temperatures** across the 11 context tasks: mean ECE 0.098 → 0.094, Brier 0.478 → 0.471. They help where the
+raw model is overconfident (When2Call 0.247 → 0.161, ANLI 0.264 → 0.192, SQuAD 2.0, WANLI). They hurt where it is
+already calibrated (RACE 0.035 → 0.068, QuAIL, CondaQA, PubMedQA; typed decisions 0.062 → 0.076). They stay on by
+default, with per-task refitting recommended in the card.
 
 ---
 

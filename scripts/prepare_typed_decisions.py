@@ -5,6 +5,7 @@ case never sit on both sides; the official test split (400 cases) stays untouche
 Writes data/td/:
   train.jsonl, dev.jsonl, test.jsonl   LIDM items, one per question, task = td/<workflow>
   train_laya.jsonl, dev_laya.jsonl     the same cases as native Laya rows {state, questions, expected}, one per case
+  train_laya_soft.jsonl, ...           the same with the soft gold {state, questions, gold} (Laya reads probabilities)
   lowo_<workflow>/{train,dev,train_laya}.jsonl   leave-one-workflow-out: the same train/dev cases minus that
                                        workflow; test on the full test.jsonl and read that workflow's accuracy
 
@@ -55,6 +56,9 @@ for name, rows in split.items():
     write_jsonl(its, OUT / f"{name}.jsonl")
     if name != "test":
         write_jsonl([laya_row(r) for r in rows], OUT / f"{name}_laya.jsonl")
+        # the same cases with the benchmark's soft gold, in Laya's native {state, questions, gold} form
+        write_jsonl([{"state": r["state"], "questions": json.loads(r["questions"]), "gold": json.loads(r["gold"])}
+                     for r in rows], OUT / f"{name}_laya_soft.jsonl")
     print(f"{name}: {len(rows)} cases, {len(its)} questions, {dict(collections.Counter(it['type'] for it in its))}, "
           f"{dict(collections.Counter(r['workflow'] for r in rows))}")
 for wf in sorted(by_wf):

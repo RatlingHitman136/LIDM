@@ -33,8 +33,9 @@ class Attention(nn.Module):
 
 
 class GeGLU(nn.Module):
-    def __init__(self, d: int, inter: int, loops: int, rank: int):
+    def __init__(self, d: int, inter: int, loops: int, rank: int, act: str = "gelu"):
         super().__init__()
+        self.act = {"gelu": F.gelu, "silu": F.silu}[act]  # silu = SwiGLU, matching UltraBERT's feed-forward
         self.Wi = nn.Linear(d, 2 * inter, bias=False)
         self.Wo = nn.Linear(inter, d, bias=False)
         self.rank = rank
@@ -49,7 +50,7 @@ class GeGLU(nn.Module):
         if self.rank:
             h = h + F.linear(F.linear(x, self.Ai[loop]), self.Bi[loop])
         a, g = h.chunk(2, dim=-1)
-        h = F.gelu(a) * g
+        h = self.act(a) * g
         out = self.Wo(h)
         if self.rank:
             out = out + F.linear(F.linear(h, self.Ao[loop]), self.Bo[loop])
@@ -57,11 +58,11 @@ class GeGLU(nn.Module):
 
 
 class FusionBlock(nn.Module):
-    def __init__(self, d: int, heads: int, inter: int, loops: int, rank: int):
+    def __init__(self, d: int, heads: int, inter: int, loops: int, rank: int, act: str = "gelu"):
         super().__init__()
         self.self_attn = Attention(d, heads)
         self.cross_attn = Attention(d, heads)
-        self.ffn = GeGLU(d, inter, loops, rank)
+        self.ffn = GeGLU(d, inter, loops, rank, act)
         # sandwich norm (pre + post per sublayer), Huginn's choice for stable looping
         self.pre = nn.ModuleList(nn.LayerNorm(d, bias=False) for _ in range(3))
         self.post = nn.ModuleList(nn.LayerNorm(d, bias=False) for _ in range(3))
@@ -74,14 +75,14 @@ class FusionBlock(nn.Module):
 
 
 class FusionHead(nn.Module):
-    def __init__(self, d=1024, heads=16, inter=2624, n_blocks=2, max_loops=1, lora_rank=0):
+    def __init__(self, d=1024, heads=16, inter=2624, n_blocks=2, max_loops=1, lora_rank=0, act="gelu"):
         super().__init__()
         self.max_loops = max_loops
         # looped heads keep every loop's activations for backward (questions x option tokens x loops: ~10 GB for 16
         # questions with 24 long options at 4 loops); recompute each block in backward instead, as the encoder does
         self.checkpoint = max_loops > 1
         rank = lora_rank if max_loops > 1 else 0
-        self.blocks = nn.ModuleList(FusionBlock(d, heads, inter, max_loops, rank) for _ in range(n_blocks))
+        self.blocks = nn.ModuleList(FusionBlock(d, heads, inter, max_loops, rank, act) for _ in range(n_blocks))
         self.norm = nn.LayerNorm(d, bias=False)
 
     def forward(self, x0, x_mask, ctx, ctx_mask, loops: int | None = None, grad_loops: int = 4):
@@ -105,13 +106,24 @@ class FusionHead(nn.Module):
 
     @torch.no_grad()
     def init_from_encoder(self, layers) -> None:
-        """Copy the encoder's top layers (MORES): self-attn weights into both attentions, MLP into FFN."""
+        """Copy the encoder's top layers (MORES): self-attn weights into both attentions, MLP into FFN. ModernBERT's
+        fused Wqkv / GeGLU Wi map directly; UltraBERT's q/k/v and gate/up projections are concatenated (SwiGLU:
+        act(gate) * up, so gate first), its RMSNorm scales copied into the pre-norms."""
         for blk, layer in zip(self.blocks, list(layers)[-len(self.blocks):]):
+            ultra = hasattr(layer, "self_attn")
+            if ultra:
+                a, m = layer.self_attn, layer.mlp
+                wqkv, wo = torch.cat([a.q_proj.weight, a.k_proj.weight, a.v_proj.weight]), a.o_proj.weight
+                wi, w2 = torch.cat([m.gate_proj.weight, m.up_proj.weight]), m.down_proj.weight
+                norms = ((0, layer.input_layernorm), (2, layer.post_attention_layernorm))
+            else:
+                wqkv, wo, wi, w2 = layer.attn.Wqkv.weight, layer.attn.Wo.weight, layer.mlp.Wi.weight, layer.mlp.Wo.weight
+                norms = ((0, layer.attn_norm), (2, layer.mlp_norm))
             for att in (blk.self_attn, blk.cross_attn):
-                att.Wqkv.weight.copy_(layer.attn.Wqkv.weight)
-                att.Wo.weight.copy_(layer.attn.Wo.weight)
-            blk.ffn.Wi.weight.copy_(layer.mlp.Wi.weight)
-            blk.ffn.Wo.weight.copy_(layer.mlp.Wo.weight)
-            for i, src in ((0, layer.attn_norm), (2, layer.mlp_norm)):
-                if isinstance(src, nn.LayerNorm):
+                att.Wqkv.weight.copy_(wqkv)
+                att.Wo.weight.copy_(wo)
+            blk.ffn.Wi.weight.copy_(wi)
+            blk.ffn.Wo.weight.copy_(w2)
+            for i, src in norms:
+                if hasattr(src, "weight") and src.weight is not None and src.weight.shape == blk.pre[i].weight.shape:
                     blk.pre[i].weight.copy_(src.weight)

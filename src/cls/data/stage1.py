@@ -151,7 +151,7 @@ def tag_zero_shot(val: list[dict], train: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------- NLI-style
 def label_nli(n: int, rng: random.Random) -> list[dict]:
     ds = _load("tasksource/zero-shot-label-nli", None, "train")
-    ds = ds.filter(lambda r: r["license_use"] != "non-commercial"
+    ds = ds.filter(lambda r: r["license_use"] == "commercial"  # commercial-clean only ("unspecified" excluded)
                    and not any(w in r["task"].lower() for w in ("banking", "clinc")))
     idx = rng.sample(range(len(ds)), min(n, len(ds)))
     return [{"task": "label_nli", "type": "noul", "state": r["premise"],

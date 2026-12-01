@@ -29,6 +29,7 @@ ap.add_argument("--ckpt", required=True, help="lidm: .pt; laya: hub id or local 
 ap.add_argument("--name", required=True)
 ap.add_argument("--test", default=str(ROOT / "data" / "td" / "test.jsonl"))
 ap.add_argument("--temps", help="stage-3b temperatures.json to apply (cls.calibration) before scoring")
+ap.add_argument("--merge-lora", action="store_true", help="lidm: fold the encoder LoRA into the base weights (faster)")
 ap.add_argument("--no-track", action="store_true")
 a = ap.parse_args()
 
@@ -41,7 +42,7 @@ for it in items:
 if a.model == "lidm":
     from cls.train import encode, load_model
 
-    enc, m, prior, st = load_model(a.ckpt)
+    enc, m, prior, st = load_model(a.ckpt, merge_lora=a.merge_lora)
 
     @torch.no_grad()
     def predict_case(case_items):

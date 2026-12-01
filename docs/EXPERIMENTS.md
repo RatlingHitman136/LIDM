@@ -9,10 +9,12 @@ the rules for deciding. Results: [RESULTS.md](RESULTS.md).
 |---|---|---|---|
 | M0 | Baselines (Laya variants, fine-tuned Laya B4, bi-encoders) | M0 mixture, 12.9k items | done |
 | M1 | Runs B / C / D on the M0 mixture, frozen encoder | M0 mixture | done, **off-plan**: see below |
-| 1 | Label reading, run B: frozen (failed), then **encoder LoRA r=16** | `scripts/prepare_stage1.py` (974k questions, 2,118 distinct option strings) | **done**: LoRA reaches Banking77 0.434 @N=77 (RESULTS.md) |
-| 2a | Typed decisions, **with encoder LoRA** (changed, see below): ablation grid A-D | design doc stage 2 mix (tasksource-jev, jev-distill-corpus-v3, rules, scores, routing, safety) | data script not written |
-| 2b | Joint-encoder control F (and E becomes the default) | same mix, new sample | not built |
-| 3 | Soft labels, then temperatures | UNLI, GoEmotions raters, DICES, ...; calibration split | not built |
+| 1 | Label reading with encoder LoRA r=16 | stage 1 (974k), stage 1b (523k, label variety), **stage 1p** (490k, production: commercial-clean, no CLINC150, minimal pairs) | done |
+| 2 | Typed decisions, same-data comparison with Laya | `data/stage2` (134,621 questions, commercial-clean) | done; LIDM-X adopted |
+| 2c | Task fine-tune on typed decisions, **soft targets** | `data/td` (1,080 cases, soft gold) | done, 3 seeds per model |
+| 3a | Soft labels from human votes (general model only) | GoEmotions raters, DICES, 25% replay | done |
+| 3b | Temperatures per question type x option count | `data/calibration` / per task | done |
+| P | **Production retrain on UltraBERT-380M**, with a same-backbone joint control | stage 1p → 2 → 3a / soft 2c | done 2026-11-26 (below) |
 
 **Why M1 was off-plan.** `docs/EXPERIMENTS.md` used to put the A-D grid on the M0 mixture "for equal-data
 comparison with B4", while the design doc puts it in stage 2a, after label reading. The M0 mixture has only
@@ -77,7 +79,7 @@ underestimate LoRA runs. **Plan change:** the encoder is adapted with LoRA from 
 "frozen until stage 2b" does not hold for this task. Next levers for the stage-1 plateau (from ~3,500 steps):
 more label variety, LoRA + bge prior (both need `--init`, see BACKLOG.md).
 
-## Context suite: zero-shot, existing checkpoints (built 2026-11-18, not yet run)
+## Context suite: zero-shot, existing checkpoints (built and run 2026-11-18)
 
 Does LIDM read the state where embeddings cannot? `src/cls/data/context_suite.py` + `scripts/eval_context_suite.py`,
 chained by `scripts/run_context_suite.sh` (~1 h; results in `logs/context_suite/summary.log`, MLflow `context_suite`).
@@ -112,6 +114,37 @@ typed decisions (2-4 options). Both sides ModernBERT-large, fine-tuned on LocalL
   MAE, latency per case). Reference: laya-typed-decisions.
 - Decision: LIDM within 3 points of same-data Laya *and* one concrete advantage (calibration, latency per case,
   regime-1 reading) -> stage 2; within 3 but no advantage -> try looping once; more than 3 below -> kill, write up.
+
+## Production recipe on UltraBERT-380M (run 2026-11-25/26)
+
+`scripts/run_ultra.sh` (logs/ultra/; `RESUME=1` continues LIDM-X stage 1 after a pause), both models from bare
+`dmis-lab/UltraBERT-380M` on the same data:
+1. **Stage 1**: `data/stage1p` (`scripts/prepare_stage1p.py`, 489,713 questions). It is stage 1b with these changes:
+   - UTCD ag_news / yahoo / emotion / sentiment_tweets and FEVER-NLI dropped (licence unknown);
+   - label-nli limited to rows marked commercial;
+   - CLINC150 removed and its 150 labels banned as options;
+   - VitaminC minimal pairs added;
+   - NLI "neutral" and VitaminC "not enough information" paraphrased (8 wordings each, with the evaluation wordings
+     held out).
+   LIDM-X: `--stage1 --encoder-lora 16 --option-attn state`, 3,826 steps × 128, about 14 h. Joint control: Laya's
+   trainer from `checkpoints/laya-ultra-base` (`scripts/make_laya_base.py`), `max_len 1024, head_max_len 512`, 7 h.
+2. **Stage 2, hard labels**: as `s2x-lidm` / `s2-laya` (lr 1e-4, `--max-len 1024 --max-opt-len 128 --max-tokens 50000`).
+3. **Evaluations**: typed decisions, context suite, label suite, minimal pairs (`scripts/summarize_ultra.py`).
+4. **3a** for the general LIDM-X model (lr 1e-5, soft targets), then the vote match, general temperatures and
+   abstain by confidence.
+5. **Soft 2c** on typed decisions, seeds 0-2 for both models (`scripts/summarize_seeds.py`).
+
+The smoke steps run first and stop the chain if either trainer fails. Every step has its own time limit.
+
+## Inference add-ons and targeted data on ModernBERT LIDM-X (2026-11-25)
+
+- **Retrieval prior** (`scripts/eval_retrieval_prior.py`): LIDM-X logit + w × cosine from bge-base or
+  UltraBERT-Embed-150M, with w fitted on half the held-out label sets. Not adopted (see RESULTS.md).
+- **Latency** (`scripts/profile_latency.py`): encoder vs head time per case, with and without merged LoRA
+  (`--merge-lora` in `eval_typed_decisions.py`).
+- **Minimal pairs** (`scripts/prepare_minimal_pairs.py`, `scripts/run_minpairs.sh`): one continuation pass on
+  12,000 VitaminC claim pairs plus equal stage-2 replay, for both models. Evaluated on VitaminC pairs (both
+  revisions right), on PAWS (evaluation only) and on the context suite.
 
 ## Next stages on LIDM-X: soft targets, then a second pass with stage-1 replay (prepared 2026-11-23)
 
@@ -186,7 +219,7 @@ beat a packed joint encoder. Laya trains at `max_len 1024, head_max_len 512` (it
   accuracy by option count and option length; references stage-1 LIDM, shipped Laya, bge, gte. Then 2c: both
   fine-tuned on typed-decisions train with the direct runs' recipes, compared with td-lidm / td-laya.
 
-## Stage 2a: ablation grid (after stage 1, frozen encoder + layer mix)
+## Stage 2a: ablation grid (not run: superseded by stage 2 with LoRA and by LIDM-X; looping tested separately)
 | Run | Head | Loops | Encoder | Question it answers |
 |---|---|---|---|---|
 | A | 2 layers self-attention over the concatenation | 1 | frozen | What does the split cost with a simple head? |
@@ -217,9 +250,10 @@ that (no gain on the M0 mixture), so C vs D is only meaningful on stage-2 data.
 Accuracy, Brier, ECE (pre/post temperature), NLL, accuracy vs #options, ms/question (p50/p95), peak VRAM.
 Training logs val accuracy per task (`val_acc/<task>`) and per type; M0 baselines go through
 `cls.eval.harness`; LIDM through `scripts/eval_lidm.py` (the same harness and task set as M0, plus AG News and Emotion; logs to MLflow `baselines` as `lidm-<name>`) and `scripts/eval_banking77.py` for a quick Banking77-only check.
-Latency (not measured yet): fresh label set vs cached options, N in {5, 20, 77, 255}; throughput sweep 1-128.
+Latency: ms per 5-question typed-decisions case (p50 / p95) in `eval_typed_decisions.py`; encoder vs head split in
+`scripts/profile_latency.py`. Not measured for LIDM-X: N = 77-255 options, throughput sweeps.
 
-## VRAM (measured, RTX 4070 SUPER 12 GB, frozen encoder)
+## VRAM (measured, RTX 4070 SUPER 12 GB)
 | Setup | Peak (and step time where measured) |
 |---|---|
 | M1 run B, M0 mixture, batch 32 | 5.4 GB |
@@ -233,3 +267,8 @@ Latency (not measured yet): fresh label set vs cached options, N in {5, 20, 77, 
 | Stage 1 run B + encoder LoRA r=16, full run (7,608 steps, validation every 500) | 5.5 GB, 6.9 h (3.3 s/step incl. validation) |
 | Stage 1 run B + encoder LoRA r=16, micro-batch 32 | 8.0 GB, 4.40 s/step |
 | Stage 1 run B + bge prior, micro-batch 16 | ~0.76 s/step (pilot) |
+| LIDM-X ModernBERT-large, stage 2, micro-batch 8 | ~2.0 s/step (batch 32); worst-case micro-batch 9.9 GB, 4.3 GB with `--max-tokens 50000` |
+| LIDM-X ModernBERT-large looped (4 loops), stage 1b, micro-batch 16 | 9.3 GB, 11.65 s/step (13 h 13 min) |
+| LIDM-X UltraBERT-380M, stage 1p, micro-batch 16 | 8.7 GB, ~11 s/step plus validation (about 14 h) |
+| LIDM-X UltraBERT-380M, stage 2 / 3a / soft 2c | 5.5 / 6.7 / 4.6 GB (2 h 23 min / 1 h 16 min / 40 min) |
+| Laya-architecture joint on UltraBERT, stage 1p / stage 2 (Laya's trainer, 8 x 8) | 7 h 11 min / 2 h 07 min |

@@ -1,26 +1,42 @@
-"""LIDM-X (Encoder.encode_x) against Hugging Face's own ModernBERT forward, in fp32 on a small ModernBERT checkpoint."""
+"""LIDM-X (Encoder.encode_x) against Hugging Face's own forward, in fp32, on small ModernBERT and UltraBERT checkpoints."""
 import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-NAME = "Alibaba-NLP/gte-modernbert-base"  # ModernBERT architecture, 22 layers
+NAMES = ["Alibaba-NLP/gte-modernbert-base", "dmis-lab/UltraBERT-150M"]  # 22 layers, window 64; 24 layers, window 128
 STATE = ("Invoice INV-2207 from Nordwind GmbH totals 4,200 EUR. The purchase order PO-118 approved 4,000 EUR for the same "
-         "48 units. Delivery note DN-77 confirms 48 units received in good condition on 3 March.")
+         "48 units. Delivery note DN-77 confirms 48 units received in good condition on 3 March. " * 3)  # > both windows
 Q = "What should accounts payable do with this invoice?"
 OPTS = ["approve: the invoice matches the order", "hold: ask the supplier for a corrected invoice", "reject"]
 
 
-@pytest.fixture(scope="module")
-def enc():
+@pytest.fixture(scope="module", params=NAMES)
+def enc(request):
     from cls.model import Encoder
 
-    e = Encoder(NAME, option_attn="state")
+    e = Encoder(request.param, option_attn="state")
     e.model.float()
     return e
 
 
+def _hf_layers(enc, ids, pos, masks, monkeypatch):
+    """HF's own layers with one mask per layer type. UltraBERT builds its masks internally, so patch its builders."""
+    if enc.model.config.model_type == "ultrabert":
+        from transformers.models.ultrabert import modeling_ultrabert as mu
+
+        monkeypatch.setattr(mu, "create_bidirectional_mask", lambda **_: masks["full_attention"])
+        monkeypatch.setattr(mu, "create_bidirectional_sliding_window_mask", lambda **_: masks["sliding_attention"])
+        out = enc.model(input_ids=ids, position_ids=pos[None], output_hidden_states=True)
+        monkeypatch.undo()
+    else:
+        out = enc.model(input_ids=ids, attention_mask=masks, position_ids=pos[None], output_hidden_states=True)
+    return out.hidden_states[1:]
+
+
 def _close(x, y):
-    return torch.allclose(x, y, atol=2e-3, rtol=2e-3), (x - y).abs().max().item()
+    # ModernBERT's [SEP] carries massive activations (~5e4) on long inputs; fp32 rounding between batch shapes (padding
+    # changes the kernel) then scales with the layer's largest value, so the absolute slack does too
+    return torch.allclose(x, y, atol=5e-3 + 1e-6 * y.abs().max().item(), rtol=2e-3), (x - y).abs().max().item()
 
 
 def test_pass_a_matches_hf(enc):
@@ -33,7 +49,7 @@ def test_pass_a_matches_hf(enc):
         assert ok, err
 
 
-def test_options_match_packed_hf_pass(enc):
+def test_options_match_packed_hf_pass(enc, monkeypatch):
     """Each option = HF's layers on one packed [A; option] sequence with the LIDM-X mask and shared positions."""
     ha, _, ho, o_mask, owner = enc.encode_x([STATE, "Short state."], [Q, "Is it short?"], [OPTS, ["no", "yes"]])
     assert owner.tolist() == [0, 0, 0, 1, 1]
@@ -48,7 +64,7 @@ def test_options_match_packed_hf_pass(enc):
         allow[s:] = True  # the option sees pass A and itself
         near = (pos[:, None] - pos[None]).abs() <= enc.model.config.sliding_window
         masks = {"full_attention": allow[None, None], "sliding_attention": (allow & near)[None, None]}
-        ref = enc.model(input_ids=ids, attention_mask=masks, position_ids=pos[None], output_hidden_states=True).hidden_states[1:]
+        ref = _hf_layers(enc, ids, pos, masks, monkeypatch)
         b = owner[u].item()
         for layer, r in enumerate(ref):
             ok, err = _close(ho[layer][u, :n], r[0, s:])
@@ -67,14 +83,16 @@ def test_option_order_does_not_matter(enc):
         assert ok, err
 
 
-def test_lidmx_batch_through_head_and_grads():
+@pytest.mark.parametrize("name", NAMES)
+def test_lidmx_batch_through_head_and_grads(name):
     """encode() + LIDM forward + backward with encoder LoRA: finite loss, every LoRA weight gets a gradient."""
     from cls.model import LIDM, Encoder, decision_loss
     from cls.train import encode
 
-    e = Encoder(NAME, lora_rank=4, option_attn="state")
+    e = Encoder(name, lora_rank=4, option_attn="state")
     e.train(True)
-    m = LIDM(e.d, e.heads, e.inter, e.n_layers, 1, 1, 4).cuda()
+    m = LIDM(e.d, e.heads, e.inter, e.n_layers, 1, 1, 4, act=e.act).cuda()
+    m.head.init_from_encoder(e.model.layers)
     items = [{"type": "choice", "state": STATE, "instructions": Q, "criteria": OPTS, "gold": 1},
              {"type": "noul", "state": "Short state.", "instructions": "Is it short?", "gold": 1}]
     inputs, gold, is_score, cos = encode(e, items)

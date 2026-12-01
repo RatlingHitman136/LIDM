@@ -32,3 +32,18 @@ Fix the **high-cardinality / long-option-description** weakness without a meanin
 ## Kill criteria
 If single-sequence Laya wins on nuance tasks AND label sets are typically <20 options, late interaction is
 not worth the complexity; report that and stop.
+
+## Outcome (2026-11-26, final LIDM-X on UltraBERT-380M; RESULTS.md, "UltraBERT-380M retrain")
+
+| Criterion | Target | Final LIDM-X | Met |
+|---|---|---|---|
+| 1. Banking77 N=77, zero-shot | >= 0.70 (N=20 >= 0.85) | 0.642 with names, 0.671 with descriptions (1,000 test questions); N=20 not re-measured | **no** (bge alone 0.696) |
+| 2. Nuance vs fine-tuned Laya | BoolQ >= 0.826, SST-5 >= 0.570 | BoolQ 0.839 (zero-shot, stage 2); SST-5 not re-measured | BoolQ yes; SST-5 open |
+| 3. Latency | <= 35 ms per question, fresh label set | 71 ms per 5-question case (~14 ms per question) on typed decisions; Banking77 N=77 not re-measured | open: LIDM-X cost grows with options x state length, so N=77 needs its own measurement |
+| 4. Calibration | ECE <= 0.1 per task after temperatures | typed decisions 0.030 after per-task temperatures; other tasks not measured with their own temperatures | typed decisions yes |
+| 5. Trains on 12 GB | yes | peak 8.7 GB (stage 1), LoRA r=16 | **yes** |
+
+**Kill criterion:** not triggered. On the same backbone and data, the joint encoder does not win nuance tasks (BoolQ
+0.771 vs 0.839). It ties only after a task fine-tune with soft targets (0.789 vs 0.791). LIDM-X wins most where
+options are many or long (13-40 options +22, Banking77 descriptions +4.6) and on reading. A plain bi-encoder
+(bge) still matches short intent names better.

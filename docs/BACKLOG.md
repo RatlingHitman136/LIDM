@@ -4,6 +4,25 @@ Ideas and known issues that were deliberately **not** done yet, with the evidenc
 fixes. Ordered by priority within each section. When an item is tried, move the result to
 [RESULTS.md](RESULTS.md) and the decision to [ARCHITECTURE.md](ARCHITECTURE.md) / [EXPERIMENTS.md](EXPERIMENTS.md).
 
+## Open after the production retrain (2026-11-26)
+
+The final model is LIDM-X on UltraBERT-380M (RESULTS.md, "UltraBERT-380M retrain"). In priority order:
+1. **Shared state per case (latency).** 71 vs 46 ms per 5-question case against the joint model. Encode the state
+   once and let each question and its options read it; this needs a retrain. Before that, measure the merged-LoRA
+   speedup on UltraBERT (−27% on ModernBERT, `--merge-lora`).
+2. **Stage-2 seeds and a learning-rate search for the joint control.** Every stage-2 comparison is one run per
+   model, and the joint control used Laya's fine-tuning defaults from a bare encoder.
+3. **Minimal-pair replay in task fine-tunes.** Soft 2c costs VitaminC pair consistency, both revisions right: −7
+   for LIDM-X, −3 for the joint model. Add a slice of stage-1 minimal pairs to 2c.
+4. **Short intent names.** Banking77 names 0.642 vs bge 0.696. Train with a retrieval prior gated by question kind;
+   an inference-time blend did not work.
+5. **NLI vote data.** 3a does not transfer to ChaosNLI, and a commercial-clean NLI disagreement set is missing.
+6. **Publishing `ratlinghitman/lidm-x-ultrabert-380m`.** The export is built and verified (RESULTS.md, "Hub export").
+   Licence decided 2026-12-01: Apache-2.0, with the CC BY-SA training sets attributed in the card. Still open: the
+   upload, private first, then public.
+7. **Measurements not yet done on the final model:** Banking77 at N=20 and latency at N=77-255, SST-5, and ECE
+   per task with its own temperatures.
+
 ## Quality levers after stage 2 (2026-11-19)
 
 Same-data results (RESULTS.md, "Kill-criterion test" and "Stage 2"): LIDM ties Laya on typed decisions (0.769 vs
@@ -19,18 +38,26 @@ Ordered by expected value for cost:
    Open-Jev / tasksource-jev targets. Loss: KL(target ‖ model) (+ 0.5 RPS for score); Laya's trainer reads `gold`
    distributions natively, so both models can train on the same targets. Expect large Brier / AUROC gains (Laya-TD,
    soft-trained: Brier 0.061 vs ours 0.12-0.15) and +1-2 accuracy. ~small code change + 2.5 h run.
+   **Done 2026-11-24: soft 2c is the biggest single gain (0.774 -> 0.793, Brier 0.261 -> 0.049); a soft stage-2 pass
+   adds nothing. Recipe: hard stage 2, soft 2c.**
 2. **More stage-2 training + ~20% stage-1 replay.** Stage-2 dev accuracy still rising at the end of the single
    pass (0.597 -> 0.655); LIDM forgot label tasks (Banking77 names 0.447 -> 0.434, CLINC150 0.795 -> 0.690). A second
    pass from `checkpoints/s2-lidm/last.pt` with replay; can share a run with item 1. ~2.5 h per pass.
+   **Done 2026-11-24: replay helps many-option label sets (+7.8 on 13-40 options) but costs reading (−3); not adopted.**
 3. **Retrieval prior for label sets.** bge alone 0.62-0.70 on Banking77 vs LIDM 0.43-0.47. Use `--prior bge`
    (or gte) where options are labels, fit the weight with `scripts/fit_prior_weight.py`; test at inference on the
    stage-2 checkpoint first (~30-60 min), retrain with the prior (and `--prior-dropout`) only if it helps.
+   **Tested 2026-11-25 (RESULTS.md, "Retrieval prior at inference"): a fixed blend helps intent labels (+3 to +6),
+   costs other label sets and reading (−2 to −5); not adopted. Remaining: train with the prior, gated by question kind.**
 4. **Targeted data for fine-detail reasoning.** Commercial-clean minimal pairs (one changed fact flips the answer,
    Nimble-style), multiple-choice reading data with near-miss distractors. Current mix has neither (RACE / QuAIL /
    VitaminC are evaluation-only, and RACE / QuAIL are non-commercial).
+   **Done 2026-11-25 for VitaminC (CC BY-SA): minimal pairs close the VitaminC gap for both models (RESULTS.md,
+   "Minimal pairs"); now part of stage 1 (`data/stage1p`). Near-miss reading distractors still open.**
 5. **Looping (C vs B) on the stage-2 mix**, initialised from stage 1 (per-loop LoRA zero-init), evaluated on the
    reasoning tasks (VitaminC, RACE, ANLI, CondaQA). Decide: >= 3 points over the single pass on those, or drop it.
    ~3 h training.
+   **Dropped 2026-11-22: 1, 2 and 4 loops agree in stage 1 (0.797) and stage 2 (dev 0.675 / 0.673 / 0.668).**
 6. **Encoder upgrade, after the late-split fix.** Planned (2026-11-20): retrain everything on a newer encoder once
    LIDM-X is decided. First candidate **UltraBERT-380M** (dmis-lab, Apache-2.0, Oct 2026; 24 layers, 1,024 wide,
    8 x 128 heads, SwiGLU, RMSNorm, local ±128 / global every 3rd layer, 32k context; native in transformers 5.22).
@@ -39,7 +66,12 @@ Ordered by expected value for cost:
    with a SiLU head FFN; LIDM-X loop for its module names (no embedding norm, final `norm`); `[MASK]`-marker works
    (`<|endoftext|> <|mask|> option`). Needs a same-backbone joint control (Laya's trainer is ModernBERT/mmBERT).
    UltraBERT-Embed-150M (MTEB v2 67.24) is the candidate retrieval prior for item 3. Others: DeBERTa-v3-large, Ettin-1B.
-7. **Laya's option budget is a setting, not a backbone limit.** Laya gives each option (head_max_len − 16) / N
+   **Done 2026-11-26 (`scripts/run_ultra.sh`; RESULTS.md, "UltraBERT-380M retrain"), with a same-backbone joint control
+   (Laya's architecture on bare UltraBERT): LIDM-X leads on 12 of 18 rows after stage 2, ties after soft 2c (+0.2).
+   Open: state shared across a case's questions (latency, 71 vs 46 ms), stage-2 seeds, an lr search for the joint control.**
+7. **Settled 2026-11-25 (RESULTS.md, "Fair-comparison checks"): retrained at a 2,048-token budget, Laya gets worse on
+   77 descriptions (0.360 -> 0.229); LIDM-X's long-option lead is architectural.** Original note: **Laya's option budget
+   is a setting, not a backbone limit.** Laya gives each option (head_max_len − 16) / N
    tokens; ModernBERT reads 8,192. Our Laya ran at head_max_len 512 (6 tokens per option at N = 77), so LIDM's +11 on
    Banking77 descriptions may be partly that setting. Before claiming it: evaluate Laya at head_max_len ~2,560 /
    max_len 4,096, and for the final comparison train Laya at the larger budget too.
@@ -53,17 +85,19 @@ Ordered by expected value for cost:
    shift the abstain rate in model- and wording-dependent directions, not a fix; describing all options is the safest.
    Next: abstain-by-confidence on CondaQA (score only yes/no, threshold on calibrated confidence), and option-to-option
    attention in a few top encoder layers (abstaining is relative to the other options).
+   **Done 2026-11-24/26: abstain by confidence gains +4 to +7 on CondaQA; paraphrased abstain options in stage 1p make
+   VitaminC's trained option worth keeping (by confidence costs 4-5 there). Rule in ARCHITECTURE.md, item 11.**
 
 Smaller items from the same runs:
-- **Temperature step as standard** (stage 3b): one temperature per question type fitted on held-out cases took
+- ~~**Temperature step as standard**~~ (built: `cls/calibration.py`, `fit_temperatures.py`) (stage 3b): one temperature per question type fitted on held-out cases took
   LIDM's ECE 0.135 -> 0.041 and Brier 0.221 -> 0.123 (raw LIDM is overconfident, T = 2-3). Needs a calibration set
   larger than 120 cases: dev-chosen thresholds undershoot their target accuracy on test by 2-4 points.
 - **Encode the state once per case**, not once per question (pass A is `state + question`): LIDM is 64 ms vs
   Laya's 44 ms per 5-question case. Options: cache the state's layers and append the question, or put all of a
   case's questions in one pass A.
-- **Minimal-pair consistency metric** (CondaQA edit groups, VitaminC pairs): is every version of a pair right?
+- ~~**Minimal-pair consistency metric**~~ (built for VitaminC pairs; CondaQA edit groups open) (CondaQA edit groups, VitaminC pairs): is every version of a pair right?
   A sharper test of understanding than accuracy; ~30 min, no training.
-- **Remove CLINC150 from the stage-1 data** (UTCD `clinc_150`): it makes every CLINC150 number for LIDM
+- ~~**Remove CLINC150 from the stage-1 data**~~ (done in `data/stage1p`) (UTCD `clinc_150`): it makes every CLINC150 number for LIDM
   in-domain (stage-1 LIDM 0.795).
 - **Selection asymmetry**: LIDM keeps its best pass on dev, Laya's trainer its final checkpoint. Refit Laya with
   3 passes (or save per pass) before reading small gaps as real.
@@ -144,7 +178,7 @@ How to test: A/B in a stage-1 pilot (~500 steps, ~6 min each), same LR, compare 
 
 ## Training infrastructure
 - ~~**`--init <checkpoint>` in `cls.train`**~~: built (head + encoder LoRA; B -> C with zero-init per-loop LoRA).
-- **Soft targets** in `decision_loss` (KL to a distribution): still not built; see "Quality levers" item 1.
+- ~~**Soft targets** in `decision_loss`~~: built (`--soft-targets`).
 - **Fixed layer mix after the pilot** (the design doc's plan): frees the ~1 GB of saved per-layer fp32 states
   per pass and makes both passes cacheable (~2 KB per token).
 - **Option cache**: all 2,118 stage-1 options at 28 layers is ~2 GB if stored unpadded (mean 16 tokens); would
@@ -159,5 +193,5 @@ How to test: A/B in a stage-1 pilot (~500 steps, ~6 min each), same LR, compare 
 ## Evaluation gaps
 - ~~LIDM through `cls.eval.harness`~~ done (M0 eval, context suite, label suite, typed decisions).
 - ~~Latency benchmark~~ done (`scripts/bench_latency.py`; per-case latency in the typed-decisions eval).
-- Temperature fitting (stage 3b) and ECE per (type, option-count bucket).
-- More than one seed for any result that decides a design question.
+- ~~Temperature fitting (stage 3b) and ECE per (type, option-count bucket)~~: built (`cls/calibration.py`).
+- More than one seed for any result that decides a design question: done for 2c (3 seeds per model); stage 2 still single-seed.
