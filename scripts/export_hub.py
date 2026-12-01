@@ -55,6 +55,8 @@ if out.exists():
 model.save_pretrained(out)
 AutoTokenizer.from_pretrained(c["encoder"]).save_pretrained(out)
 shutil.copy(ROOT / "hub" / "lidmx" / "README.md", out / "README.md")
+# the Hub's standard large-file rules (kept without the dot in hub/lidmx so they do not apply inside this repo)
+shutil.copy(ROOT / "hub" / "lidmx" / "gitattributes", out / ".gitattributes")
 size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 1e9
 print(f"exported {ckpt.relative_to(ROOT)} -> {out.relative_to(ROOT)}: {sum(p.numel() for p in model.parameters()) / 1e6:.0f}M "
       f"params, {size:.2f} GB, temperatures: {len(temps)} entries; files: {sorted(f.name for f in out.iterdir())}")

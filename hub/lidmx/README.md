@@ -56,6 +56,9 @@ sequence budget, long option descriptions are fine, and option order does not ch
 
 Requires `transformers` with native UltraBERT support (tested with 5.22.1) and `torch`.
 
+The model has its own API (`decide` / `predict` below). It does **not** work with
+`pipeline("zero-shot-classification")`, and the Hub's hosted widget cannot run it (custom code).
+
 ```python
 import torch
 from transformers import AutoModel, AutoTokenizer
